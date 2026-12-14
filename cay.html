@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Christmas Tree</title>
+    <style>
+        /* Căn giữa khung hình giống cửa sổ Tkinter nền đen */
+        
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+        
+        body {
+            background-color: #000000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            overflow: hidden;
+            font-family: monospace;
+        }
+        
+        canvas {
+            background-color: #000000;
+            display: block;
+            /* Giữ tỉ lệ vuông 805x805 và tự co giãn nếu màn hình nhỏ hơn */
+            max-width: 100vw;
+            max-height: 100vh;
+            width: 805px;
+            height: 805px;
+            object-fit: contain;
+            image-rendering: pixelated;
+        }
+    </style>
+</head>
+
+<body>
+    <!-- Canvas kích thước cố định 805x805 pixel giống hệt W = H = 805 trong Python -->
+    <canvas id="canvas" width="805" height="805"></canvas>
+
+    <script>
+        /**
+         * Christmas tree made of text characters, drawn as a spinning 3D point cloud.
+         * Ported 1:1 from Python (numpy + tkinter) to pure JavaScript + HTML5 Canvas.
+         * Controls: SPACE = pause | R = replay the build-up | ESC = reset/stop
+         */
+
+        const W = 805;
+        const H = 805;
+
+        // ---------------------------------------------------------------- PRNG --
+        // Bộ sinh số ngẫu nhiên có seed cố định để giữ nguyên hình dáng cây thông
+        function mulberry32(seed) {
+            return function() {
+                let t = seed += 0x6D2B79F5;
+                t = Math.imul(t ^ t >>> 15, t | 1);
+                t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+                return ((t ^ t >>> 14) >>> 0) / 4294967296;
+            };
+        }
+
+        const rand = mulberry32(7);
+
+        // Phân phối chuẩn (Normal distribution - Box-Muller) tương đương rng.normal
+        function randn() {
+            let u = 0,
+                v = 0;
+            while (u === 0) u = rand();
+            while (v === 0) v = rand();
+            return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+        }
+
+        // Phân phối đều [low, high) tương đương rng.uniform
+        function uniform(low, high) {
+            return low + rand() * (high - low);
+        }
+
+        // ---------------------------------------------------------------- geometry --
+        const TREE_H = 2.5;
+        const TREE_R = 1.15;
+        const BASE_Y = -1.2;
+        const TIERS = 5;
+
+        const CAM_DIST = 9.0;
+        const FOCAL = 2250.0 * 805 / 900;
+        const TILT = 0.22;
+
+        const GOLD = [255, 205, 70];
+        const RED = [230, 45, 50];
+        const BAUBLES = [
+            RED,
+            GOLD, [70, 130, 255],
+            [255, 125, 190],
+            [255, 150, 40],
+            [170, 90, 230]
+        ];
+
+        // angle(deg), distance from trunk, (sx, sy, sz), yaw(deg), box color, ribbon color, delay
+        const GIFTS = [
+            [200, 1.20, [0.55, 0.42, 0.50], 25, [150, 100, 210], GOLD, 0.00],
+            [250, 1.05, [0.42, 0.55, 0.42], -15, [60, 170, 90], RED, 0.25],
+            [320, 1.30, [0.60, 0.40, 0.50], 40, RED, GOLD, 0.50],
+            [10, 1.20, [0.45, 0.35, 0.45], 10, [60, 100, 230], RED, 0.75],
+            [80, 1.25, [0.50, 0.45, 0.50], -30, [235, 120, 40], GOLD, 1.00],
+            [140, 1.10, [0.38, 0.30, 0.38], 20, RED, GOLD, 1.25],
+        ];
+
+        function rotYPoint(x, y, z, a) {
+            const c = Math.cos(a);
+            const s = Math.sin(a);
+            return [
+                x * c + z * s,
+                y, -x * s + z * c
+            ];
+        }
+
+        function treeRadius(h) {
+            // Radius of the tree at relative height h (0 bottom .. 1 top), with drooping tiers.
+            const frac = (h * TIERS) % 1.0;
+            return TREE_R * (1 - h) * (0.62 + 0.38 * (1 - frac));
+        }
+
+        function sphere(center, radius, n) {
+            const pts = [];
+            for (let i = 0; i < n; i++) {
+                let vx = randn();
+                let vy = randn();
+                let vz = randn();
+                const norm = Math.hypot(vx, vy, vz) || 1;
+                vx /= norm;
+                vy /= norm;
+                vz /= norm;
+                pts.push([
+                    center[0] + vx * radius,
+                    center[1] + vy * radius,
+                    center[2] + vz * radius
+                ]);
+            }
+            return pts;
+        }
+
+        function boxSurface(size, n) {
+            // Random points on the surface of a box centered at the origin, plus face normals.
+            const [sx, sy, sz] = size;
+            const areas = [sy * sz, sy * sz, sx * sz, sx * sz, sx * sy, sx * sy];
+            const totalArea = areas.reduce((a, b) => a + b, 0);
+            const probs = areas.map(a => a / totalArea);
+            const cumProbs = [];
+            let acc = 0;
+            for (let p of probs) {
+                acc += p;
+                cumProbs.push(acc);
+            }
+
+            const pts = [];
+            const nrm = [];
+
+            for (let i = 0; i < n; i++) {
+                const r = rand();
+                let f = 0;
+                while (f < 5 && r > cumProbs[f]) f++;
+
+                const pt = [
+                    uniform(-0.5, 0.5) * sx,
+                    uniform(-0.5, 0.5) * sy,
+                    uniform(-0.5, 0.5) * sz
+                ];
+                const nm = [0, 0, 0];
+                const axis = Math.floor(f / 2);
+                const sign = (f % 2 === 1) ? 1 : -1;
+                pt[axis] = sign * size[axis] / 2;
+                nm[axis] = sign;
+
+                pts.push(pt);
+                nrm.push(nm);
+            }
+            return {
+                pts,
+                nrm
+            };
+        }
+
+        class Cloud {
+            constructor() {
+                this._p = [];
+                this._c = [];
+                this._t = [];
+            }
+
+            add(pts, colors, t0s) {
+                const isSingleColor = typeof colors[0] === 'number';
+                const isSingleT0 = typeof t0s === 'number';
+
+                for (let i = 0; i < pts.length; i++) {
+                    this._p.push(pts[i][0], pts[i][1], pts[i][2]);
+                    const col = isSingleColor ? colors : colors[i];
+                    this._c.push(
+                        Math.max(0, Math.min(255, col[0])),
+                        Math.max(0, Math.min(255, col[1])),
+                        Math.max(0, Math.min(255, col[2]))
+                    );
+                    this._t.push(isSingleT0 ? t0s : t0s[i]);
+                }
+            }
+
+            finish() {
+                this.count = this._t.length;
+                this.pos = new Float32Array(this._p);
+                this.col = new Float32Array(this._c);
+                this.t0 = new Float32Array(this._t);
+                // Giải phóng mảng tạm
+                this._p = null;
+                this._c = null;
+                this._t = null;
+                return this;
+            }
+        }
+
+        function buildScene() {
+            const cloud = new Cloud();
+
+            // 1. ground disc (snowy white)
+            {
+                const n = 34000;
+                const pts = [];
+                const cols = [];
+                const t0s = [];
+                for (let i = 0; i < n; i++) {
+                    const r = 1.8 * Math.sqrt(rand());
+                    const a = rand() * 2 * Math.PI;
+                    pts.push([r * Math.cos(a), BASE_Y - 0.02, r * Math.sin(a)]);
+                    const shade = 190 + rand() * 60;
+                    cols.push([shade * 0.85, shade * 0.93, shade]);
+                    t0s.push(r * 0.35);
+                }
+                cloud.add(pts, cols, t0s);
+            }
+
+            // 2. trunk
+            {
+                const n = 120;
+                const pts = [];
+                for (let i = 0; i < n; i++) {
+                    const a = rand() * 2 * Math.PI;
+                    pts.push([0.13 * Math.cos(a), BASE_Y + rand() * 0.3, 0.13 * Math.sin(a)]);
+                }
+                cloud.add(pts, [110, 70, 40], 0.2);
+            }
+
+            // 3. tree body: mostly on the surface, grows from the bottom up
+            {
+                const n = 22000;
+                const pts = [];
+                const cols = [];
+                const t0s = [];
+                for (let i = 0; i < n; i++) {
+                    const h = Math.pow(rand(), 0.85);
+                    const a = rand() * 2 * Math.PI;
+                    const r = treeRadius(h) * (1 - Math.pow(rand(), 3) * 0.85);
+                    pts.push([r * Math.cos(a), BASE_Y + h * TREE_H, r * Math.sin(a)]);
+                    const k = rand();
+                    cols.push([15 + 35 * k, 105 + 125 * k, 25 + 40 * k]);
+                    t0s.push(0.4 + h * 2.8 + rand() * 0.25);
+                }
+                cloud.add(pts, cols, t0s);
+            }
+
+            // 4. garland spiral
+            {
+                const n = 3500;
+                const hArr = new Float64Array(n);
+                for (let i = 0; i < n; i++) hArr[i] = uniform(0.07, 0.90);
+                hArr.sort();
+
+                const pts = [];
+                const cols = [];
+                const t0s = [];
+                for (let i = 0; i < n; i++) {
+                    const h = hArr[i];
+                    const ang = h * 5.5 * 2 * Math.PI;
+                    const r = treeRadius(h) * 1.04;
+                    pts.push([
+                        r * Math.cos(ang),
+                        BASE_Y + h * TREE_H + uniform(-0.02, 0.02),
+                        r * Math.sin(ang)
+                    ]);
+                    const m = uniform(0.8, 1.1);
+                    cols.push([RED[0] * m, RED[1] * m, RED[2] * m]);
+                    t0s.push(3.4 + (h - 0.07) * 2.2);
+                }
+                cloud.add(pts, cols, t0s);
+            }
+
+            // 5. baubles
+            {
+                for (let i = 0; i < 20; i++) {
+                    const h = uniform(0.08, 0.85);
+                    const a = uniform(0, 2 * Math.PI);
+                    const r = treeRadius(h) * 0.97;
+                    const c = [r * Math.cos(a), BASE_Y + h * TREE_H - 0.03, r * Math.sin(a)];
+                    cloud.add(sphere(c, 0.1, 260), BAUBLES[i % BAUBLES.length], 4.6 + i * 0.12);
+                }
+            }
+
+            // 6. star on top
+            {
+                const n = 800;
+                const cy = BASE_Y + TREE_H + 0.13;
+                const star = [];
+                while (star.length < n) {
+                    const x = uniform(-1, 1);
+                    const y = uniform(-1, 1);
+                    const ang = Math.atan2(y, x);
+                    const rad = Math.hypot(x, y);
+                    // Phép chia lấy dư giống Python: ((a % b) + b) % b
+                    const step = (2 * Math.PI) / 5;
+                    const rawMod = (ang - Math.PI / 2 + Math.PI / 5);
+                    const posMod = ((rawMod % step) + step) % step;
+                    const d = Math.abs(posMod - Math.PI / 5);
+                    if (rad <= 1.0 + (0.42 - 1.0) * d / (Math.PI / 5)) {
+                        star.push([x * 0.19, cy + y * 0.19, uniform(-0.04, 0.04)]);
+                    }
+                }
+                cloud.add(star, [255, 215, 80], 4.2);
+            }
+
+            // 7. gifts: boxes, crossed ribbons and a bow
+            {
+                for (const [deg, dist, size, yaw, color, rib, delay] of GIFTS) {
+                    const a = deg * Math.PI / 180;
+                    const y = yaw * Math.PI / 180;
+                    const [sx, sy, sz] = size;
+                    const base = [dist * Math.cos(a), BASE_Y + sy / 2, dist * Math.sin(a)];
+                    const {
+                        pts,
+                        nrm
+                    } = boxSurface(size, 3200);
+                    const w = 0.06 * (sx + sz) / 1.0;
+
+                    const rotPts = [];
+                    const cols = [];
+                    const t0s = [];
+
+                    for (let i = 0; i < pts.length; i++) {
+                        const p = pts[i];
+                        const nm = nrm[i];
+                        const isRib = ((Math.abs(p[0]) < w) && (nm[0] === 0)) ||
+                            ((Math.abs(p[2]) < w) && (nm[2] === 0));
+                        const baseCol = isRib ? rib : color;
+                        const m = uniform(0.85, 1.1);
+                        cols.push([baseCol[0] * m, baseCol[1] * m, baseCol[2] * m]);
+
+                        const t0 = 5.4 + delay + (p[1] / sy + 0.5) * 0.4 + (isRib ? 0.35 : 0);
+                        t0s.push(t0);
+
+                        const rp = rotYPoint(p[0], p[1], p[2], y);
+                        rotPts.push([rp[0] + base[0], rp[1] + base[1], rp[2] + base[2]]);
+                    }
+                    cloud.add(rotPts, cols, t0s);
+
+                    for (const sgn of[-1, 1]) {
+                        const bow = sphere([sgn * 0.07, sy / 2 + 0.03, 0], 0.055, 40);
+                        const rotBow = bow.map(bp => {
+                            const rp = rotYPoint(bp[0], bp[1], bp[2], y);
+                            return [rp[0] + base[0], rp[1] + base[1], rp[2] + base[2]];
+                        });
+                        cloud.add(rotBow, rib, 6.6 + delay);
+                    }
+                }
+            }
+
+            return cloud.finish();
+        }
+
+        // ----------------------------------------------------------- rendering ------
+        const CW = 5;
+        const CH = 7;
+        const COLS = Math.floor(W / CW); // 161
+        const ROWS = Math.floor(H / CH); // 115
+        const NUM_CELLS = ROWS * COLS;
+
+        const GLYPH_CHARS = "01#$%&*+=@";
+        const GLYPH_ROWS = {
+            "0": [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."],
+            "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
+            "#": [".#.#.", ".#.#.", "#####", ".#.#.", "#####", ".#.#.", ".#.#."],
+            "$": ["..#..", ".####", "#.#..", ".###.", "..#.#", "####.", "..#.."],
+            "%": ["##..#", "##..#", "...#.", "..#..", ".#...", "#..##", "#..##"],
+            "&": [".##..", "#..#.", "#.#..", ".#...", "#.#.#", "#..#.", ".##.#"],
+            "*": [".....", "#.#.#", ".###.", "#####", ".###.", "#.#.#", "....."],
+            "+": [".....", "..#..", "..#..", "#####", "..#..", "..#..", "....."],
+            "=": [".....", ".....", "#####", ".....", "#####", ".....", "....."],
+            "@": [".###.", "#...#", "#.###", "#.#.#", "#.###", "#....", ".###."],
+        };
+
+        // Precompute glyph bitmasks: 10 glyphs + 1 empty glyph (index 10)
+        const GL = new Uint8Array(11 * CH * CW);
+        for (let g = 0; g < 10; g++) {
+            const rows = GLYPH_ROWS[GLYPH_CHARS[g]];
+            for (let r = 0; r < CH; r++) {
+                for (let c = 0; c < CW; c++) {
+                    GL[(g * CH + r) * CW + c] = rows[r][c] === "#" ? 1 : 0;
+                }
+            }
+        }
+        // Index 10 remains all zeros (empty cell)
+
+        const NSNOW = 380;
+
+        // Pre-allocate render buffers for 30+ FPS performance
+        const zBuf = new Float32Array(NUM_CELLS);
+        const gidBuf = new Int8Array(NUM_CELLS);
+        const colBuf = new Uint8Array(NUM_CELLS * 3);
+
+        const canvas = document.getElementById("canvas");
+        const ctx = canvas.getContext("2d", {
+            alpha: false
+        });
+        const imgData = ctx.createImageData(W, H);
+        const pixels = imgData.data; // RGBA Uint8ClampedArray
+
+        // Khởi tạo kênh Alpha = 255 một lần duy nhất
+        for (let i = 3; i < pixels.length; i += 4) {
+            pixels[i] = 255;
+        }
+
+        function render(scene, snow, t, angle) {
+            // Reset cell buffers
+            zBuf.fill(-1e9);
+            gidBuf.fill(10); // 10 = empty cell (-1 in Python)
+            colBuf.fill(0);
+
+            const ca = Math.cos(angle);
+            const sa = Math.sin(angle);
+            const ct = Math.cos(TILT);
+            const st = Math.sin(TILT);
+
+            const pos = scene.pos;
+            const col = scene.col;
+            const t0 = scene.t0;
+            const count = scene.count;
+
+            // Project & Z-buffer directly into cells (nearest z wins, identical to sorting far->near)
+            for (let i = 0; i < count; i++) {
+                if (t0[i] > t) continue;
+
+                const i3 = i * 3;
+                const px0 = pos[i3];
+                const py0 = pos[i3 + 1];
+                const pz0 = pos[i3 + 2];
+
+                // rot_y
+                const rx = px0 * ca + pz0 * sa;
+                const ry = py0;
+                const rz = -px0 * sa + pz0 * ca;
+
+                // tilt camera
+                const y = ry * ct - rz * st;
+                const z = ry * st + rz * ct;
+
+                // perspective
+                const k = FOCAL / (CAM_DIST - z);
+                const sx = W * 0.5 + rx * k;
+                const sy = H * 0.5 - y * k;
+
+                const cx = Math.floor(sx / CW);
+                const cy = Math.floor(sy / CH);
+
+                if (cx >= 0 && cx < COLS && cy >= 0 && cy < ROWS) {
+                    const cell = cy * COLS + cx;
+                    // Trong Python: order = np.argsort(z) (từ nhỏ đến lớn), điểm sau đè điểm trước
+                    // Nếu z lớn hơn hoặc bằng zBuf[cell], điểm này gần hơn (hoặc trùng z nhưng index lớn hơn)
+                    if (z >= zBuf[cell]) {
+                        zBuf[cell] = z;
+                        gidBuf[cell] = i % 10;
+
+                        let shade = 0.45 + 0.55 * (z + 2.2) / 4.4;
+                        if (shade < 0.45) shade = 0.45;
+                        else if (shade > 1.0) shade = 1.0;
+
+                        const c3 = cell * 3;
+                        colBuf[c3] = (col[i3] * shade) | 0;
+                        colBuf[c3 + 1] = (col[i3 + 1] * shade) | 0;
+                        colBuf[c3 + 2] = (col[i3 + 2] * shade) | 0;
+                    }
+                }
+            }
+
+            // Expand cells -> pixels: strokes at full brightness (mul = 256), background darker (mul = 97)
+            for (let row = 0; row < ROWS; row++) {
+                const pyBase = row * CH;
+                const rowCellOffset = row * COLS;
+
+                for (let colIdx = 0; colIdx < COLS; colIdx++) {
+                    const cell = rowCellOffset + colIdx;
+                    const g = gidBuf[cell];
+                    const c3 = cell * 3;
+                    const r = colBuf[c3];
+                    const gr = colBuf[c3 + 1];
+                    const b = colBuf[c3 + 2];
+
+                    const pxBase = colIdx * CW;
+                    const gOffset = g * CH * CW;
+
+                    for (let dy = 0; dy < CH; dy++) {
+                        const yOffset = (pyBase + dy) * W;
+                        const gRowOffset = gOffset + dy * CW;
+
+                        for (let dx = 0; dx < CW; dx++) {
+                            const mul = GL[gRowOffset + dx] ? 256 : 97;
+                            const pIdx = (yOffset + pxBase + dx) * 4;
+                            pixels[pIdx] = (r * mul) >> 8;
+                            pixels[pIdx + 1] = (gr * mul) >> 8;
+                            pixels[pIdx + 2] = (b * mul) >> 8;
+                        }
+                    }
+                }
+            }
+
+            // Snow: small white 2x2 dots drawn on top
+            for (let i = 0; i < NSNOW; i++) {
+                const i3 = i * 3;
+                const px0 = snow[i3];
+                const py0 = snow[i3 + 1];
+                const pz0 = snow[i3 + 2];
+
+                const rx = px0 * ca + pz0 * sa;
+                const ry = py0;
+                const rz = -px0 * sa + pz0 * ca;
+
+                const y = ry * ct - rz * st;
+                const z = ry * st + rz * ct;
+
+                const k = FOCAL / (CAM_DIST - z);
+                const sx = Math.floor(W * 0.5 + rx * k);
+                const sy = Math.floor(H * 0.5 - y * k);
+
+                let sv = 0.5 + 0.5 * (z + 2.2) / 4.4;
+                if (sv < 0.5) sv = 0.5;
+                else if (sv > 1.0) sv = 1.0;
+                const v = (255 * sv) | 0;
+
+                for (let dx = 0; dx <= 1; dx++) {
+                    const xx = sx + dx;
+                    if (xx >= 0 && xx < W) {
+                        for (let dy = 0; dy <= 1; dy++) {
+                            const yy = sy + dy;
+                            if (yy >= 0 && yy < H) {
+                                const pIdx = (yy * W + xx) * 4;
+                                pixels[pIdx] = v;
+                                pixels[pIdx + 1] = v;
+                                pixels[pIdx + 2] = v;
+                            }
+                        }
+                    }
+                }
+            }
+
+            ctx.putImageData(imgData, 0, 0);
+        }
+
+        // ----------------------------------------------------------- main loop ------
+        function main() {
+            const scene = buildScene();
+
+            const snow = new Float32Array(NSNOW * 3);
+            const fall = new Float32Array(NSNOW);
+            const phase = new Float32Array(NSNOW);
+
+            for (let i = 0; i < NSNOW; i++) {
+                snow[i * 3] = uniform(-3, 3);
+                snow[i * 3 + 1] = uniform(BASE_Y, 2.4);
+                snow[i * 3 + 2] = uniform(-3, 3);
+                fall[i] = uniform(0.25, 0.7);
+                phase[i] = uniform(0, 6.28);
+            }
+
+            const state = {
+                t: 0.0,
+                angle: 0.0,
+                paused: false,
+                stopped: false,
+                last: performance.now() / 1000
+            };
+
+            // Controls: SPACE = pause | R = replay the build-up | ESC = quit/stop
+            window.addEventListener("keydown", (e) => {
+                if (e.code === "Escape") {
+                    state.stopped = true;
+                    ctx.fillStyle = "#000000";
+                    ctx.fillRect(0, 0, W, H);
+                } else if (e.code === "Space") {
+                    e.preventDefault();
+                    state.paused = !state.paused;
+                } else if (e.key.toLowerCase() === "r") {
+                    state.t = 0.0;
+                    if (state.stopped) {
+                        state.stopped = false;
+                        state.last = performance.now() / 1000;
+                        requestAnimationFrame(frame);
+                    }
+                }
+            });
+
+            function frame() {
+                if (state.stopped) return;
+
+                const now = performance.now() / 1000;
+                let dt = now - state.last;
+                state.last = now;
+
+                // Giới hạn dt tối đa 0.1s để tránh nhảy cóc khi chuyển tab trình duyệt
+                if (dt > 0.1) dt = 0.1;
+                if (state.paused) dt = 0.0;
+
+                state.t += dt;
+                state.angle += dt * 0.5;
+
+                for (let i = 0; i < NSNOW; i++) {
+                    const i3 = i * 3;
+                    snow[i3 + 1] -= fall[i] * dt;
+                    snow[i3] += Math.sin(state.t * 1.3 + phase[i]) * 0.15 * dt;
+                    if (snow[i3 + 1] < BASE_Y) {
+                        snow[i3 + 1] = 2.4;
+                        snow[i3] = uniform(-3, 3);
+                    }
+                }
+
+                render(scene, snow, state.t, state.angle);
+                requestAnimationFrame(frame);
+            }
+
+            requestAnimationFrame(frame);
+        }
+
+        window.onload = main;
+    </script>
+</body>
+
+</html>
